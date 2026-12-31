@@ -142,6 +142,7 @@ export async function checkinStore(env, site, code) {
 
 // ---- GET /v1/checkin?store=  チェックインの画面用 ----
 //   state: 'ready'(記録できる。count・next・needLocation・csrf)| 'recorded'(制限の時間の中。count・at・nextAt・reward・next)| 'not_member'(本人のレコードが無い。signup)
+//   ready・recorded には page(会員のページの slug。登録情報へのリンク用)も返す
 //   特典は「記録済み」のときだけ返す(次の来店の前に QR を読み直して、前回の特典の画面を出せないように)
 export async function getCheckin(env, ctx, site, v, code) {
   const o = await openCheckin(env, site);
@@ -153,6 +154,7 @@ export async function getCheckin(env, ctx, site, v, code) {
   if (mem.error) return mem.error;
   const base = { ok: true, store: { name: store.name }, notice: c.notice };
   if (mem.none) return out(200, { ...base, state: 'not_member', signup: signupCapable(page, v.ident) });
+  base.page = page.slug; // 「登録情報を確認・変更する」のリンク先(本人が入れる会員のページ)
   const key = await holdKey(env, site, page, mem.record, store);
   const now = Date.now();
   const count = countOf(cell(mem.record, c.countField));

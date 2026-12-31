@@ -264,7 +264,7 @@ describe('画面用の情報', () => {
   it('開いたとき: 本人の回数・次の特典・フォームのトークン。照合の条件は保管庫が組み立てる', async () => {
     const r = await get(`/v1/checkin?store=${CODE_A}`, await sessionOf());
     expect(r.status).toBe(200);
-    expect(r.body).toMatchObject({ ok: true, state: 'ready', store: { name: '本店' }, count: 4, next: { count: 5, remaining: 1, name: 'ドリンク 1 杯' }, needLocation: true });
+    expect(r.body).toMatchObject({ ok: true, state: 'ready', store: { name: '本店' }, page: 'members', count: 4, next: { count: 5, remaining: 1, name: 'ドリンク 1 杯' }, needLocation: true });
     expect(typeof r.body.csrf).toBe('string');
     expect(r.body.reward).toBeUndefined(); // 記録の前は特典を出さない
     const q = app.calls.find((c) => c.path === 'records.json');
