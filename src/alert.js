@@ -49,3 +49,21 @@ export function codeFailMail(lang, { siteName, url, domain = '', forCompany = fa
   };
   return M[lang] || M.ja;
 }
+
+// 来店チェックイン: 来店回数は記録できたが、来店ログに追加できなかった(トークンの権限・フィールドの設定の変更など)。
+//   管理者の通知先(ドメイン全体の設定の notifyEmail)に、サイトごとに UTC の 1 時間に 1 回まで知らせる。本文に会員・店舗・位置を入れない
+export async function alertCheckinLog(env, site) {
+  if (!(await firstInHour(env, site, 'checkin_log'))) return;
+  if (!env.RESEND_API_KEY || !site.settings.notifyEmail) return;
+  const m = checkinLogMail(site.settings.lang || 'ja', { siteName: site.settings.name || site.slug, url: siteUrlOf(env, site) });
+  await sendEmail(env, { to: site.settings.notifyEmail, subject: m.subject, text: m.text, from: env.MAIL_FROM || 'KINTAUROS マイページ <noreply@kintauros.com>' }, { logTo: false });
+}
+export function checkinLogMail(lang, { siteName, url }) {
+  const M = {
+    ja: { subject: `【KINTAUROS マイページ】${siteName}: 来店ログに記録できませんでした`, text: `${siteName} のマイページ(${url})の来店チェックインで、来店回数は記録できましたが、来店ログのアプリへの追加に失敗しました。\n\n次の点をご確認ください。\n・来店ログのアプリの API トークンが有効で、「レコード追加」だけにチェックが付いていること\n・設定で選んだ来店ログのフィールドが、アプリに残っていること(フィールドコードを変えていないこと)\n・「受付キー」以外のフィールドに「値の重複を禁止する」や必須の設定が無いこと\n\n失敗が続く間、この通知は 1 時間に 1 回まで送ります。\n\n--\nこの通知の宛先は、マイページ プラグインの設定画面「ドメイン全体」の「管理者の通知先」で変更できます。このメールは自動送信しています。返信しても届きません。` },
+    en: { subject: `[KINTAUROS My Page] ${siteName}: a visit could not be added to the visit log`, text: `In the visit check-in of the member page of ${siteName} (${url}), the visit count was recorded, but adding a record to the visit log app failed.\n\nPlease check the following.\n- The API token of the visit log app is valid and only "Add records" is selected\n- The visit log fields selected in the settings still exist in the app (their field codes have not been changed)\n- No field other than the receipt key prohibits duplicate values or is required\n\nWhile the failures continue, this notice is sent at most once an hour.\n\n--\nYou can change the recipient of this notice in "Administrator notifications" on the "Whole domain" tab of the My Page plug-in settings. This message was sent automatically. Replies are not delivered.` },
+    zh: { subject: `【KINTAUROS 我的页面】${siteName}: 未能记录到来店日志`, text: `${siteName} 的会员页面(${url})的来店签到中，来店次数已记录，但向来店日志应用添加记录失败。\n\n请确认以下几点。\n・来店日志应用的 API 令牌有效，且只勾选了「添加记录」\n・设置中选择的来店日志字段仍保留在应用中(字段代码未被更改)\n・除「受理键」以外的字段没有设置「禁止重复值」或必填\n\n失败持续期间，此通知每小时最多发送 1 次。\n\n--\n此通知的收件人可以在我的页面插件设置画面「整个域名」的「管理员通知地址」中更改。本邮件为自动发送。回复本邮件不会送达。` },
+    'zh-TW': { subject: `【KINTAUROS 我的頁面】${siteName}: 未能記錄到來店記錄`, text: `${siteName} 的會員頁面(${url})的來店簽到中，來店次數已記錄，但向來店記錄應用程式新增記錄失敗。\n\n請確認以下幾點。\n・來店記錄應用程式的 API 權杖有效，且只勾選了「新增記錄」\n・設定中選擇的來店記錄欄位仍保留在應用程式中(欄位代碼未被變更)\n・除「受理鍵」以外的欄位沒有設定「禁止重複值」或必填\n\n失敗持續期間，此通知每小時最多發送 1 次。\n\n--\n此通知的收件人可以在我的頁面外掛程式設定畫面「整個網域」的「管理員通知地址」中變更。本郵件為自動發送。回覆本郵件不會送達。` },
+  };
+  return M[lang] || M.ja;
+}

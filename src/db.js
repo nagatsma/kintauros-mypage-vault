@@ -1,7 +1,7 @@
 // D1 アクセスの薄い層。クエリは必ず .bind() のプリペアドステートメント(SERVICE-POLICY §4-6)。
 // 不変条件: レコードの内容・添付・生のアドレスをこの DB に入れない
 import { nowIso, safeJsonParse } from './util.js';
-import { OPS_LOG_KEEP_DAYS, RATE_EVENTS_KEEP_MS } from './config.js';
+import { CHECKIN_HOLD_KEEP_MS, OPS_LOG_KEEP_DAYS, RATE_EVENTS_KEEP_MS } from './config.js';
 
 const parseSite = (row) => (row ? { ...row, settings: safeJsonParse(row.settings, {}) } : null);
 const parsePage = (row) => (row ? { ...row, settings: safeJsonParse(row.settings, {}) } : null);
@@ -83,6 +83,44 @@ export async function markTokenVerified(db, pageId) {
   await db.prepare('UPDATE pages SET token_verified_at = ?, token_error = NULL WHERE id = ?').bind(now, pageId).run();
 }
 
+// ---- 来店チェックイン ----
+// 来店ログのトークン(追加だけ。サイト DEK で暗号化済み)。appId は検証したアプリ
+export async function setSiteCheckinToken(db, siteId, { tokenEnc, last4, appId }) {
+  const now = nowIso();
+  await db.prepare('UPDATE sites SET checkin_token_enc = ?, checkin_token_last4 = ?, checkin_token_verified_at = ?, checkin_token_error = NULL, checkin_token_app = ?, updated_at = ? WHERE id = ?').bind(tokenEnc, last4, now, appId, now, siteId).run();
+  return now;
+}
+export async function clearSiteCheckinToken(db, siteId, error = null) {
+  await db.prepare('UPDATE sites SET checkin_token_enc = NULL, checkin_token_last4 = NULL, checkin_token_verified_at = NULL, checkin_token_error = ?, checkin_token_app = NULL, updated_at = ? WHERE id = ?').bind(error, nowIso(), siteId).run();
+}
+export async function markCheckinTokenVerified(db, siteId) {
+  await db.prepare('UPDATE sites SET checkin_token_verified_at = ?, checkin_token_error = NULL WHERE id = ?').bind(nowIso(), siteId).run();
+}
+// 再チェックインの制限の確保(1 つの SQL。「読んでから書く」にしない — 2 回押し・並列の呼び出しですり抜けないように)。
+//   同じ会員・同じ店舗の行が無いか、あっても cutoff(いまから制限の時間だけ前)以前のものなら、書き込み中の印として入れる。
+//   戻り値: 確保できたら { at }、制限の時間の中に行があれば null
+export async function reserveCheckinHold(db, { siteId, memberHash, store, at, cutoff, geo, distance }) {
+  return db.prepare("INSERT INTO checkin_holds (site_id, member_hash, store, at, state, claimed_at, geo, distance) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(site_id, member_hash, store) DO UPDATE SET at = excluded.at, state = 'pending', claimed_at = excluded.claimed_at, geo = excluded.geo, distance = excluded.distance WHERE checkin_holds.at <= ? RETURNING at")
+    .bind(siteId, memberHash, store, at, nowIso(), geo, distance, cutoff).first();
+}
+export async function getCheckinHold(db, { siteId, memberHash, store }) {
+  return db.prepare('SELECT * FROM checkin_holds WHERE site_id = ? AND member_hash = ? AND store = ?').bind(siteId, memberHash, store).first();
+}
+// 止まった処理の印を引き継ぐ(書き込み中のまま staleBefore より古いものだけ。並列でも 1 つだけが受け取る)
+export async function takeOverCheckinHold(db, { siteId, memberHash, store, oldAt, at, staleBefore, geo, distance }) {
+  return db.prepare("UPDATE checkin_holds SET at = ?, claimed_at = ?, geo = ?, distance = ? WHERE site_id = ? AND member_hash = ? AND store = ? AND state = 'pending' AND at = ? AND claimed_at <= ? RETURNING at")
+    .bind(at, nowIso(), geo, distance, siteId, memberHash, store, oldAt, staleBefore).first();
+}
+// 記録済みにする(書き込み中の印を 1 つだけが受け取る。受け取ったものが来店ログを書く)。staleBefore を渡すと、それより古い印だけ
+export async function finishCheckinHold(db, { siteId, memberHash, store, at, staleBefore = null }) {
+  const sql = `UPDATE checkin_holds SET state = 'done' WHERE site_id = ? AND member_hash = ? AND store = ? AND state = 'pending' AND at = ?${staleBefore ? ' AND claimed_at <= ?' : ''} RETURNING at, geo, distance`;
+  return db.prepare(sql).bind(...[siteId, memberHash, store, at], ...(staleBefore ? [staleBefore] : [])).first();
+}
+// 確保を戻す(会員レコードの更新がはっきり失敗したとき。もう一度ためせる)
+export async function releaseCheckinHold(db, { siteId, memberHash, store, at }) {
+  await db.prepare("DELETE FROM checkin_holds WHERE site_id = ? AND member_hash = ? AND store = ? AND state = 'pending' AND at = ?").bind(siteId, memberHash, store, at).run();
+}
+
 // ---- フィールド定義のキャッシュ ----
 export async function getFormCache(db, pageId) {
   const row = await db.prepare('SELECT * FROM form_cache WHERE page_id = ?').bind(pageId).first();
@@ -158,6 +196,7 @@ export async function cleanup(db) {
     db.prepare('DELETE FROM mau WHERE month < ?').bind(prev),
     db.prepare('DELETE FROM revoked_sessions WHERE expires_at < ?').bind(now.toISOString()),
     db.prepare('DELETE FROM usage_counters WHERE bucket < ?').bind(new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString().slice(0, 13)),
+    db.prepare('DELETE FROM checkin_holds WHERE at < ?').bind(new Date(now.getTime() - CHECKIN_HOLD_KEEP_MS).toISOString()),
   ]);
 }
 
@@ -179,6 +218,7 @@ export async function deleteSite(db, siteId) {
     db.prepare('DELETE FROM rate_events WHERE site_id = ?').bind(siteId),
     db.prepare('DELETE FROM mau WHERE site_id = ?').bind(siteId),
     db.prepare('DELETE FROM revoked_sessions WHERE site_id = ?').bind(siteId),
+    db.prepare('DELETE FROM checkin_holds WHERE site_id = ?').bind(siteId),
     db.prepare('DELETE FROM sites WHERE id = ?').bind(siteId),
   ]);
 }

@@ -20,6 +20,7 @@ export const INFO = {
   upload: 'kintauros-mypage-vault/upload', // アップロード済みの添付の識別子(kintone の一時的な fileKey。セッション・ページに結び付ける)
   csrf: 'kintauros-mypage/csrf',        // 編集フォームごとのトークン(§4.5。サイト・セッション・ページ・レコードに結び付ける)
   signup: 'kintauros-mypage/signup',    // 自己登録の画面のトークン(本人確認した識別子・ページ・30 分。§19)
+  checkin: 'kintauros-mypage-vault/checkin', // 来店チェックインの画面のトークン(サイト・セッション・店舗に結び付ける)
 };
 
 export const hmacHex = (env, text, info = INFO.hash) => envelope.hmacHex(env, text, info);

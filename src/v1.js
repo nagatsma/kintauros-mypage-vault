@@ -26,8 +26,13 @@
 //   POST /v1/signup/form { token } / POST /v1/signup { token, values }   自己登録(セッションなし。本人確認の直後のトークン)
 //   POST /v1/line/link { c }                      連携用リンクが使えるか
 //   POST /v1/line/connect { ticket }              LINE の連携の書き込み(メンバー自身の連携はセッション必須)
+//  来店チェックイン(src/checkin.js。量の上限はメンバーのデータの API と同じ):
+//   GET  /v1/checkin/store?store=     入口の画面用(セッションなし)→ { store: { name }, entry, notice }
+//   GET  /v1/checkin?store=           チェックインの画面用 → { state: 'ready' | 'recorded' | 'not_member', … }
+//   POST /v1/checkin { store, csrf, pos | geoError }   記録 → { result: 'recorded' | 'cooldown' | 'far' | 'no_location' | 'not_member', … }
 // 結果: { result: 'login', session: { value, maxAge, exp }, member, method, pageIds, next }
 //       | { result: 'no_pages', member, signupAvailable, next } | { result: 'signup', signup: { token, page }, member, next }
+import { checkinStore, getCheckin, postCheckin } from './checkin.js';
 import { hostBelongs, resolveSiteByHost, siteServing } from './hosts.js';
 import { emailCodeInfo, finishGoogle, finishLine, myPages, siteInfo, startEmail, startGoogle, startLine, tooManyFromIp, verifyEmail } from './member-auth.js';
 import { cardOf, downloadFile, getRecord, lineConnect, lineLinkInfo, listRecords, saveRecord, signup, signupForm, uploadFile } from './member-data.js';
@@ -67,6 +72,7 @@ export async function handleV1(request, env, ctx, url) {
 
   if (method === 'GET' && path === '/v1/site') return reply(await siteInfo(env, site, { cardOf }));
   if (method === 'GET' && path === '/v1/login/email/code') return reply(await emailCodeInfo(env, site, url.searchParams.get('c')));
+  if (method === 'GET' && path === '/v1/checkin/store') return reply(await checkinStore(env, site, url.searchParams.get('store')));
   if (method === 'POST' && path.startsWith('/v1/login/')) {
     const input = await body(request);
     if (!input) return fail(400, 'invalid_body');
@@ -107,6 +113,17 @@ export async function handleV1(request, env, ctx, url) {
     const r = await myPages(env, site, v.ident, url.searchParams.get('next'));
     if (r.status === 200) r.body.card = cardOf(site, await listPages(env.DB, site.id));
     return reply(r);
+  }
+
+  // ---- 来店チェックイン(量の上限が無ければ開かない・メンバーごとの 1 分の回数はデータの API と同じ枠)----
+  if (path === '/v1/checkin') {
+    if (method !== 'GET' && method !== 'POST') return fail(404, 'not_found');
+    if (!dataLimitsConfigured(env)) return fail(503, 'limits_not_configured');
+    if (await memberOverRate(env, site, await identHash(env, v.ident))) return fail(429, 'rate_limited');
+    if (method === 'GET') return reply(await getCheckin(env, ctx, site, v, url.searchParams.get('store')));
+    const input = await body(request);
+    if (!input) return fail(400, 'invalid_body');
+    return reply(await postCheckin(env, ctx, site, v, input));
   }
 
   // ---- メンバーのデータ(P3)----

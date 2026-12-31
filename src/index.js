@@ -10,12 +10,14 @@
 // 日次 cron: 一時データの掃除・ライセンスの再確認・トークンの権限の再検証・使用回数の古い日の掃除
 import { authenticatePage, isSiteAdmin, SITE_ADMIN_ERROR } from './auth.js';
 import { corsHeaders } from './cors.js';
-import { deleteAddToken, deletePageApi, deleteToken, getPageState, getSlugCheck, postAddToken, postCreatePage, postLineLink, postLineTest, postLogoutAll, postTest, postToken, putPage, putSite, refreshLicenseIfStale } from './api.js';
-import { cleanup, clearPageAddToken, clearPageToken, deleteSite, getSiteById, listPages, logOp, markAddTokenVerified, markTokenVerified, updatePageSettings } from './db.js';
+import { deleteAddToken, deletePageApi, deleteToken, getPageState, getSlugCheck, postAddToken, postCheckinQr, postCreatePage, postLineLink, postLineTest, postLogoutAll, postTest, postToken, putPage, putSite, refreshLicenseIfStale } from './api.js';
+import { cleanup, clearPageAddToken, clearPageToken, clearSiteCheckinToken, markCheckinTokenVerified, deleteSite, getSiteById, listPages, logOp, markAddTokenVerified, markTokenVerified, updatePageSettings } from './db.js';
 import { invalidRecordBody } from './kit/kintone.js';
 import { gateStub, SiteGate } from './gate.js';
 import { formDef, kintoneFor, pageAddToken, pageToken } from './kintone.js';
 import { checkMypageLicense, licenseServeState } from './license.js';
+import { decryptSecret } from './crypto.js';
+import { checkinLogPage, checkinOf, checkinProbe } from './settings.js';
 import { json, nowIso } from './util.js';
 import { handleV1 } from './v1.js';
 
@@ -81,6 +83,8 @@ async function handleApi(request, env, ctx, url) {
     return postLogoutAll(env, page, site, cors);
   } else if (sub === 'site' && action === 'line-test' && method === 'POST') {
     return postLineTest(request, env, page, site, cors);
+  } else if (sub === 'site' && action === 'checkin-qr' && method === 'POST') {
+    return postCheckinQr(request, env, page, site, cors);
   } else if (sub === 'line-link' && !action && method === 'POST') {
     return postLineLink(request, env, page, site, cors);
   }
@@ -153,6 +157,23 @@ export async function runTokenRecheck(env) {
     if (r.error === 'unreachable' || r.error === 'unexpected' || r.error === 'cannot_test_add') continue;
     await clearPageAddToken(env.DB, page.id, r.error);
     await logOp(env.DB, site.id, page.id, 'system', 'add_token_revoked', { error: r.error });
+  }
+  // 来店ログのトークン(来店チェックイン)も毎日、追加だけであることを再検証する。権限が広がっていたら破棄する(チェックインは止まる)
+  const ckRows = await env.DB.prepare("SELECT id FROM sites WHERE checkin_token_enc IS NOT NULL AND status = 'active' AND (checkin_token_verified_at IS NULL OR checkin_token_verified_at < ?) LIMIT 100").bind(new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString()).all();
+  for (const row of ckRows.results) {
+    const site = await getSiteById(env.DB, row.id);
+    if (!site || !site.checkin_token_app) continue;
+    const c = checkinOf(site);
+    const probe = checkinProbe(c);
+    const token = await decryptSecret(env, site.dek_wrapped, site.checkin_token_enc).catch(() => null);
+    if (!token || !probe || c.log.appId !== site.checkin_token_app) continue; // 設定と合わないトークンは使われない(/v1 は checkin_off)。空のレコードを作らないように検証もしない
+    const r = await kintoneFor(env, site, checkinLogPage(c)).checkAddOnly(site.domain, site.checkin_token_app, token, probe);
+    if (r.ok) { await markCheckinTokenVerified(env.DB, site.id); continue; }
+    // 検証用の本文でレコードができた = 来店日時・来店回数のフィールドがアプリから消えた。毎日空のレコードを作らないように、ここで止める
+    const created = r.error === 'unexpected' && /^record_created/.test(r.detail || '');
+    if (!created && (r.error === 'unreachable' || r.error === 'unexpected' || r.error === 'cannot_test_add')) continue;
+    await clearSiteCheckinToken(env.DB, site.id, created ? 'checkin_log_fields' : r.error);
+    await logOp(env.DB, site.id, null, 'system', 'checkin_token_revoked', { error: created ? 'checkin_log_fields' : r.error });
   }
   if (stopped) console.log(`[cron token] ${stopped} page(s) stopped`);
   // 使用回数の古い日の掃除(サイトごと)

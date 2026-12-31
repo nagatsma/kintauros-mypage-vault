@@ -24,7 +24,9 @@ import * as line from './line.js';
 import { identMatches, isEmail, matchSpec, membershipQuery, pageAcceptsIdent } from './match.js';
 import { issueSession, signSignup, verifySession } from './session.js';
 import { overLimit, siteLimit } from './quota.js';
+import { checkinOf } from './settings.js';
 import { turnstileOk } from './turnstile.js';
+import { CHECKIN_PATH_RE } from './config.js';
 import { nowIso, randomToken, safeNext, timingSafeEqual, utcMonth } from './util.js';
 
 const MIN = 60 * 1000;
@@ -75,7 +77,9 @@ export async function checkMembership(env, site, pages, ident) {
   return results.filter(Boolean);
 }
 // next(戻り先)から入口のページを求める
-export const entryPageOf = (pages, next) => {
+//   site を渡すと、来店チェックインの画面(/_checkin/{店舗})は会員のアプリのページを入口とみなす(その人が会員かどうかを必ず確かめるため)
+export const entryPageOf = (pages, next, site = null) => {
+  if (site && CHECKIN_PATH_RE.test(next || '')) return pages.find((p) => p.id === checkinOf(site).page) || null;
   const m = /^\/([a-z0-9-]+)\//.exec(next || '');
   return m ? pages.find((p) => p.slug === m[1]) || null : null;
 };
@@ -154,13 +158,14 @@ export async function completeLogin(env, site, ctx, { ident, method, pageIds, ne
 //   登録先が入口の「あわせて確認するページ」の外にあることがあるので、ほかのページで入れた人は登録先を改めて確かめる(登録の直前にも /v1/signup が確かめる)
 export async function afterVerify(env, site, ctx, { ident, method, pageIds, pages, next, su }) {
   const i = asIdent(ident);
-  const sp = su ? signupPageFor(site, pages, entryPageOf(pages, next), i) : null;
+  const sp = su ? signupPageFor(site, pages, entryPageOf(pages, next, site), i) : null;
   if (sp && !pageIds.includes(sp.id) && !(pageIds.length && (await checkMembership(env, site, [sp], i)).length)) {
     const token = await signSignup(env, { s: site.id, k: i.kind, e: i.id, n: i.name || '', p: sp.id, next: safeNext(next), exp: Date.now() + SIGNUP_TOKEN_TTL_MS });
     return out(200, { ok: true, result: 'signup', signup: { token, page: sp.slug }, member: member(i), method, next: safeNext(next) });
   }
   if (!pageIds.length) return out(200, { ok: true, result: 'no_pages', member: member(i), method, signupAvailable: !su && siteHasSignup(pages), next: safeNext(next) });
-  return completeLogin(env, site, ctx, { ident: i, method, pageIds, next: su ? '/?already=1' : next, pages });
+  // 来店チェックインの入口(QR)から来た登録済みの人は、そのままチェックインの画面へ戻す
+  return completeLogin(env, site, ctx, { ident: i, method, pageIds, next: su && !CHECKIN_PATH_RE.test(next || '') ? '/?already=1' : next, pages });
 }
 
 // ---- メールの確認コード ----
@@ -178,7 +183,7 @@ export async function startEmail(env, site, host, input, { ip }) {
   if ((await countRate(env.DB, site.id, 'email_site', 'site', since(HOUR))) >= EMAIL_SENDS_PER_SITE_HOUR) return fail(429, 'too_many');
 
   const pages = await listPages(env.DB, site.id);
-  const entry = entryPageOf(pages, next);
+  const entry = entryPageOf(pages, next, site);
   const pageIds = await checkMembership(env, site, scopePages(site, pages, entry), email);
   const code = newEmailCode();
   const id = randomToken(12);
@@ -301,7 +306,10 @@ export async function startLine(env, site, host, input, { ip, session }) {
     extra.lk = String(input.link);
   }
   const st = await startOAuth(env, site, host, 'line', extra.cn || extra.lk ? { ...input, su: 0 } : input, extra);
-  const url = line.authorizeUrl(site.line_channel_id, { redirectUri: callbackUrl(env, 'line'), state: st.state, nonce: st.nonce, challenge: st.challenge });
+  // 来店チェックインを使うサイトでは、LINE ログインの画面で公式アカウントの友だち追加を促す(設定。連携の流れでは出さない)
+  const ck = checkinOf(site);
+  const botPrompt = ck.enabled && !extra.cn && !extra.lk && ck.friend !== 'none' ? ck.friend : '';
+  const url = line.authorizeUrl(site.line_channel_id, { redirectUri: callbackUrl(env, 'line'), state: st.state, nonce: st.nonce, challenge: st.challenge, botPrompt });
   return out(200, { ok: true, url, bind: st.bind });
 }
 
@@ -335,7 +343,7 @@ export async function finishGoogle(env, ctx, input, { ip }) {
   const acc = acceptEmail(v.claims);
   if (!acc.accepted) return fail(400, 'google_unverified', { ...back(data), email: acc.email });
   const pages = await listPages(env.DB, site.id);
-  const pageIds = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, data.n)), acc.email);
+  const pageIds = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, data.n, site)), acc.email);
   const r = await afterVerify(env, site, ctx, { ident: acc.email, method: 'google', pageIds, pages, next: data.n, su: !!data.su });
   return out(r.status, { ...r.body, ...back(data), next: r.body.next });
 }
@@ -361,7 +369,7 @@ export async function finishLine(env, ctx, input, { ip }) {
     return out(200, { ok: true, result: 'line_connect', ticket: `${id}.${secret}`, ...back(data) });
   }
   const pages = await listPages(env.DB, site.id);
-  const pageIds = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, data.n)), ident);
+  const pageIds = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, data.n, site)), ident);
   const r = await afterVerify(env, site, ctx, { ident, method: 'line', pageIds, pages, next: data.n, su: !!data.su });
   return out(r.status, { ...r.body, ...back(data), next: r.body.next });
 }
@@ -369,7 +377,7 @@ export async function finishLine(env, ctx, input, { ip }) {
 // GET /v1/me/pages?next=  本人が入れるページ(入口のページの「あわせて確認するページ」に従う。メニューの Cookie の作り直し用)
 export async function myPages(env, site, ident, next) {
   const pages = await listPages(env.DB, site.id);
-  const ids = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, safeNext(next))), ident);
+  const ids = await checkMembership(env, site, scopePages(site, pages, entryPageOf(pages, safeNext(next), site)), ident);
   const list = orderPages(site, pages).filter((p) => ids.includes(p.id)).map((p) => ({ id: p.id, slug: p.slug, name: p.settings.name || '' }));
   return out(200, { ok: true, pageIds: list.map((p) => p.id), pages: list, member: member(ident), line: isLine(ident) });
 }

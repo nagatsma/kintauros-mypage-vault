@@ -11,13 +11,14 @@
 //   POST   /api/pages/{id}/site/logout-all     一斉ログアウト(session_epoch を進める。同上)
 //   POST   /api/pages/{id}/site/line-test      LINE チャネルのテスト(同上)
 //   POST   /api/pages/{id}/line-link           LINE 連携用リンクの発行(同上)
+//   POST   /api/pages/{id}/site/checkin-qr     来店チェックインの店舗の QR(同上。設定と来店ログのトークンは PUT …/site で)
 //   /site/* はトークン(閲覧+編集・検証済み)の無いページからは 403 site_admin_requires_token(index.js。設計 §7)
 //   GET    /api/slug-check?slug=               サイトのサブドメインの利用可否(認証なし)
 import { normalizeKintoneDomain } from './kit/domain.js';
 import { isPlausibleKey, isSiteAdmin } from './auth.js';
-import { MYPAGE_PLUGIN_ID, PAGE_SLUG_RE, RESERVED_PAGE_SLUGS, RESERVED_SITE_SLUGS, SLUG_RE } from './config.js';
+import { CHECKIN_STORE_CODE_RE, MYPAGE_PLUGIN_ID, PAGE_SLUG_RE, RESERVED_PAGE_SLUGS, RESERVED_SITE_SLUGS, SLUG_RE } from './config.js';
 import { INFO, decryptSecret, encryptSecret, encryptToken, hmacHex, kekConfigured, newWrappedDek } from './crypto.js';
-import { clearPageAddToken, clearPageToken, deletePage, getFormCache, getPageByApp, getPageBySlug, getSiteByDomain, getSiteBySlug, insertCode, listPages, logOp, mauCounts, orderPages, setPageAddToken, setPageToken, setSiteDek, setSiteLine, updatePageSettings, updateSiteSettings } from './db.js';
+import { clearPageAddToken, clearPageToken, clearSiteCheckinToken, setSiteCheckinToken, deletePage, getFormCache, getPageByApp, getPageBySlug, getSiteByDomain, getSiteBySlug, insertCode, listPages, logOp, mauCounts, orderPages, setPageAddToken, setPageToken, setSiteDek, setSiteLine, updatePageSettings, updateSiteSettings } from './db.js';
 import { invalidRecordBody } from './kit/kintone.js';
 import { isChannelId, isChannelSecret, lineCallbackUrl, testChannel } from './line.js';
 import { qrSvg } from './qr.js';
@@ -25,7 +26,8 @@ import { gateUsage } from './gate.js';
 import { formDef, kintoneFor, pageToken } from './kintone.js';
 import { checkMypageLicense, refreshLicenseIfStale } from './license.js';
 import { isEmail, membershipQuery, sanitizeCondition } from './match.js';
-import { validatePageSettings, validateSiteSettings, cardForPage } from './settings.js';
+import { validatePageSettings, validateSiteSettings, cardForPage, checkinLogPage, checkinOf, checkinProbe, checkinTokenReady } from './settings.js';
+import { usablePage } from './member-auth.js';
 import { json, nowIso, randomToken, readJson, sha256Hex, utcMonth } from './util.js';
 
 export const siteUrlOf = (env, site) => (site.custom_host && site.host_status === 'active' ? `https://${site.custom_host}/` : `https://${site.slug}.${env.PUBLIC_BASE_DOMAIN}/`);
@@ -98,6 +100,11 @@ async function state(env, page, site, cors, extra = {}) {
         license: { status: site.license_status, plan: site.license_plan, expiresAt: site.license_expires_at },
         // LINE(§4.2.10)。シークレットは返さない(設定済みかどうかだけ)
         line: { channelId: site.line_channel_id || '', secretSet: !!site.line_secret_enc, callbackUrl: lineCallbackUrl(env) },
+        // 来店チェックイン。来店ログのトークンは返さない(状態だけ)。店舗の QR に入る URL は設定画面にだけ返す
+        checkin: {
+          token: { set: !!site.checkin_token_enc, last4: site.checkin_token_last4 || null, verifiedAt: site.checkin_token_verified_at || null, error: site.checkin_token_error || null, appId: site.checkin_token_app || null },
+          stores: checkinOf(site).stores.map((s) => ({ id: s.id, url: checkinUrlOf(env, site, s) })),
+        },
         settingsUpdatedAt: site.settings_updated_at || null,
         settingsUpdatedBy: updatedBy ? { pageId: updatedBy.id, appId: updatedBy.app_id, name: updatedBy.settings.name } : null,
         pages: pages.map((p, i) => ({ id: p.id, appId: p.app_id, slug: p.slug, name: p.settings.name, enabled: !!p.settings.enabled, tokenSet: !!p.token_enc, tokenError: p.token_error || null, url: pageUrlOf(env, site, p), usageToday: usage.usage[p.app_id] ?? 0, dailyLimit: p.settings.dailyLimit, lineField: (p.settings.line && p.settings.line.field) || '', lineCandidates: candidates[i], cardCandidates: cardCands[i], memberTable: (p.settings.member && p.settings.member.table) || '' })),
@@ -109,6 +116,95 @@ async function state(env, page, site, cors, extra = {}) {
     200,
     cors
   );
+}
+
+// ---- 来店チェックイン(設計は kintauros-plugins の docs/MYPAGE-CHECKIN-DESIGN-2026-12.md §4.3)----
+export const checkinUrlOf = (env, site, store) => `${siteUrlOf(env, site)}_checkin/${store.code}`;
+const newStoreId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => 'abcdefghijklmnopqrstuvwxyz0123456789'[b % 36]).join('');
+const newStoreCode = () => randomToken(12); // 16 文字(base64url)
+// 会員のアプリのフィールドの型(保管庫が書く 3 つと、来店ログに写すフィールド)
+const COPY_TYPES = new Set(['SINGLE_LINE_TEXT', 'NUMBER', 'CALC', 'LINK', 'DROP_DOWN', 'RADIO_BUTTON', 'DATE', 'TIME', 'DATETIME', 'RECORD_NUMBER', 'CHECK_BOX', 'MULTI_SELECT', 'MULTI_LINE_TEXT']);
+
+// サイト全体の設定の保存のうち、来店チェックインの分。next は検証済みの値(validateCheckin)。ops は { token?, clearToken?, renew?: [店舗の id] }。
+//   店舗の id と code は保管庫が決める(届いた code は使わない)。来店ログのトークンは、追加だけであることを検証してからサイト DEK で暗号化して置く。
+//   戻り値: null(成功。next と site を書き換える)| { status, body }(保存しない)
+async function applyCheckin(env, site, page, allPages, next, ops) {
+  const prev = checkinOf(site);
+  const bad = (status, error, extra = {}) => ({ status, body: { ok: false, error, ...extra } });
+  const invalid = (path, message) => bad(400, 'invalid_settings', { details: [{ path, message }] });
+  // 店舗: 既にある店舗(id が同じ)は保管庫のコードを保つ。新しい店舗と「QR を作り直す」は新しい乱数(古い QR は使えなくなる)
+  const old = new Map(prev.stores.filter((s) => s.id && CHECKIN_STORE_CODE_RE.test(s.code)).map((s) => [s.id, s]));
+  const renew = new Set(Array.isArray(ops.renew) ? ops.renew.filter((x) => typeof x === 'string') : []);
+  next.stores = next.stores.map((s) => {
+    const known = s.id ? old.get(s.id) : null;
+    return { ...s, id: known ? s.id : newStoreId(), code: known && !renew.has(s.id) ? known.code : newStoreCode() };
+  });
+
+  // 来店ログのトークン: ここでは検証だけ行い、D1 への反映(置く・捨てる)は、ほかの検証がすべて通ってから最後に行う(断った保存でトークンを失わない)
+  const fresh = typeof ops.token === 'string' && ops.token.trim() ? ops.token.trim() : '';
+  //   捨てる: 明示の破棄・チェックインをオフにした・来店ログのアプリを変えた(トークンは前のアプリのもの)
+  const drop = !fresh && (ops.clearToken === true ? 'manual' : prev.enabled && !next.enabled ? 'disabled' : site.checkin_token_enc && site.checkin_token_app !== next.log.appId ? 'app_changed' : '');
+  if (fresh) {
+    if (!/^[A-Za-z0-9]{20,64}$/.test(fresh)) return bad(400, 'invalid_token');
+    if (!kekConfigured(env)) return bad(503, 'kek_not_configured');
+    const probe = checkinProbe(next);
+    if (!next.log.appId || !probe) return invalid('checkin.log', '来店ログのアプリと、来店日時・来店回数のフィールドを先に選んでください');
+    if (allPages.some((p) => p.app_id === next.log.appId)) return invalid('checkin.log.appId', '来店ログには、マイページで使っていない別のアプリを指定してください');
+    const check = await kintoneFor(env, site, checkinLogPage(next)).checkAddOnly(site.domain, next.log.appId, fresh, probe);
+    await logOp(env.DB, site.id, page.id, 'plugin', 'checkin_token_check', { ok: check.ok, error: check.error || null });
+    if (!check.ok) {
+      // 検証用の本文が検証エラーにならずレコードができた = 来店日時・来店回数のフィールドコードがアプリに無い(空のレコードが 1 件できている)
+      const created = check.error === 'unexpected' && /^record_created/.test(check.detail || '');
+      return bad(check.error === 'unreachable' ? 503 : 400, created ? 'checkin_log_fields' : check.error, { detail: check.detail || null });
+    }
+  }
+
+  // 有効にするとき: 会員のアプリ(ページ)とフィールドの型・来店ログのトークンを確かめる
+  if (next.enabled) {
+    const member = allPages.find((p) => p.id === next.page) || null;
+    if (!member || !usablePage(member)) return invalid('checkin.page', '会員のアプリは、マイページを使っている(API トークンを登録済みの)アプリから選んでください');
+    if (member.settings.member.table) return invalid('checkin.page', '来店チェックインは、メンバーのメールアドレスがテーブルの列ではないアプリでだけ使えます');
+    if (allPages.some((p) => p.app_id === next.log.appId)) return invalid('checkin.log.appId', '来店ログには、マイページで使っていない別のアプリを指定してください');
+    const viewToken = await pageToken(env, member).catch(() => null);
+    const def = viewToken ? await formDef(env, site, member, kintoneFor(env, site, member), viewToken) : { ok: false };
+    if (!def.ok) return bad(503, 'unreachable');
+    const typeOf = (c) => (def.fields[c] && !def.fields[c].lookup ? def.fields[c].type : '');
+    const reserved = [member.settings.member.field, member.settings.line && member.settings.line.field, member.settings.record.updaterField, member.settings.record.lastLoginField];
+    if (typeOf(next.countField) !== 'NUMBER') return invalid('checkin.countField', '来店回数には、数値のフィールドを選んでください');
+    if (typeOf(next.lastAtField) !== 'DATETIME') return invalid('checkin.lastAtField', '最終来店日時には、日時のフィールドを選んでください');
+    if (typeOf(next.lastStoreField) !== 'SINGLE_LINE_TEXT' || reserved.includes(next.lastStoreField)) return invalid('checkin.lastStoreField', '最終来店店舗には、ほかの用途に使っていない文字列(1 行)のフィールドを選んでください');
+    const badCopy = next.log.copy.find((x) => !def.fields[x.from] || !COPY_TYPES.has(def.fields[x.from].type));
+    if (badCopy) return invalid('checkin.log.copy', `来店ログに写せないフィールドです: ${badCopy.from}`);
+    if (!fresh && (drop || !checkinTokenReady(site, next))) return bad(409, 'checkin_token_required');
+  }
+
+  // 反映
+  if (fresh) {
+    if (!site.dek_wrapped) {
+      const dek = await newWrappedDek(env);
+      await setSiteDek(env.DB, site.id, dek);
+      site.dek_wrapped = dek;
+    }
+    const enc = await encryptSecret(env, site.dek_wrapped, fresh);
+    const at = await setSiteCheckinToken(env.DB, site.id, { tokenEnc: enc, last4: fresh.slice(-4), appId: next.log.appId });
+    Object.assign(site, { checkin_token_enc: enc, checkin_token_last4: fresh.slice(-4), checkin_token_verified_at: at, checkin_token_error: null, checkin_token_app: next.log.appId });
+  } else if (drop) {
+    if (site.checkin_token_enc || site.checkin_token_error) {
+      await clearSiteCheckinToken(env.DB, site.id);
+      await logOp(env.DB, site.id, page.id, 'plugin', 'checkin_token_cleared', { reason: drop });
+    }
+    Object.assign(site, { checkin_token_enc: null, checkin_token_last4: null, checkin_token_verified_at: null, checkin_token_error: null, checkin_token_app: null });
+  }
+  return null;
+}
+
+// POST /api/pages/{id}/site/checkin-qr  body: { store: 店舗の id }  店舗の QR(SVG)と URL。印刷用の画面はプラグインが作る
+export async function postCheckinQr(request, env, page, site, cors) {
+  const body = (await readJson(request, 64 * 1024)) || {};
+  const store = checkinOf(site).stores.find((s) => s.id && s.id === body.store && CHECKIN_STORE_CODE_RE.test(s.code));
+  if (!store) return json({ ok: false, error: 'store_not_found' }, 404, cors);
+  const url = checkinUrlOf(env, site, store);
+  return json({ ok: true, name: store.name, url, qr: qrSvg(url) }, 200, cors);
 }
 
 // POST /api/pages  body: { domain, appId, key, name, pageSlug? }
@@ -303,7 +399,8 @@ export async function postTest(request, env, page, site, cors) {
   return json({ ok: true, count: matched, rawCount: r.totalCount ?? r.records.length }, 200, cors);
 }
 
-// PUT /api/pages/{id}/site  body: { settings?, slug?, line?: { channelId, channelSecret?, clear? } }
+// PUT /api/pages/{id}/site  body: { settings?, slug?, line?: { channelId, channelSecret?, clear? }, checkin?: { token?, clearToken?, renew?: [店舗の id] } }
+//   settings.checkin を含めない保存(来店チェックインに対応する前の版の設定画面)では、来店チェックインの設定をそのまま残す
 export async function putSite(request, env, page, site, cors) {
   const body = await readJson(request, 256 * 1024);
   if (!body) return json({ ok: false, error: 'invalid_body' }, 400, cors);
@@ -367,6 +464,11 @@ export async function putSite(request, env, page, site, cors) {
     const resolved = cardForPage(v.value.card, cardPage);
     if (v.value.card.enabled && !resolved) return json({ ok: false, error: 'invalid_settings', details: [{ path: 'card.field', message: 'メンバー証の対象のアプリと、そのアプリで「閲覧」を付けた QR コードのフィールドを選んでください' }] }, 400, cors);
     if (resolved) v.value.card.fields = resolved.fields;
+    if (body.settings.checkin === undefined) v.value.checkin = checkinOf(site);
+    else {
+      const r = await applyCheckin(env, site, page, allPages, v.value.checkin, body.checkin && typeof body.checkin === 'object' && !Array.isArray(body.checkin) ? body.checkin : {});
+      if (r) return json(r.body, r.status, cors);
+    }
     await updateSiteSettings(env.DB, site.id, v.value, page.id);
     site.settings = v.value;
     site.settings_updated_by = page.id;
