@@ -9,7 +9,7 @@
 //   4. 添付は保管庫が署名した識別子だけ(表示中のレコードの fileKey をセッション・ページ・レコードに結び付ける)。アップロードも中継だけで保存しない
 //   5. 量の上限(quota.js): メンバーごとの 1 分の回数(v1.js)・1 セッションが 1 時間に取得するレコード数(ここ)
 // 応答にトークン・fileKey・シークレットを含めない。D1・ログにレコードの内容・アドレスを置かない
-import { CSRF_TTL_MS, FILE_LINK_TTL_MS, LAST_LOGIN_MAX_RECORDS, LIST_PAGE_SIZE, PAGE_SLUG_RE, SAVE_OPS_MAX, SEARCH_KEYWORD_MAX, TEXT_INPUT_MAX, UPLOAD_HANDLE_TTL_MS } from './config.js';
+import { CHECKIN_PATH_RE, CSRF_TTL_MS, FILE_LINK_TTL_MS, LAST_LOGIN_MAX_RECORDS, LIST_PAGE_SIZE, PAGE_SLUG_RE, SAVE_OPS_MAX, SEARCH_KEYWORD_MAX, TEXT_INPUT_MAX, UPLOAD_HANDLE_TTL_MS } from './config.js';
 import { INFO, hmacHex, sign, verify } from './crypto.js';
 import { deleteCode, getCode, getPageById, getPageBySlug, listPages, logOp, takeCode } from './db.js';
 import { commentText, editableColumns, editableFieldCodes, msgFor, planFieldEdit, planSignup, planTableOps, signupFieldCodes, summarizeRow } from './edit.js';
@@ -20,7 +20,7 @@ import { identMatches, listQuery, matchSpec, membershipQuery, normalizeEmail, pa
 import { STATE_RE, afterVerify, checkMembership, completeLogin, entryPageOf, lineConfigured, scopePages, signupCapable, usablePage } from './member-auth.js';
 import { reserveRecords } from './quota.js';
 import { verifySession, verifySignup } from './session.js';
-import { cardForPage, requestedFields } from './settings.js';
+import { cardForPage, checkinLockedFields, requestedFields } from './settings.js';
 import { sha256Hex, timingSafeEqual } from './util.js';
 import { LISTABLE_TYPES, listRow, viewRecord } from './view.js';
 
@@ -36,6 +36,7 @@ async function openPage(env, site, slug, ident) {
   if (!page) return { error: fail(404, 'page_not_found') };
   if (!usablePage(page)) return { error: fail(404, 'page_stopped') };
   if (!pageAcceptsIdent(page, ident)) return { error: fail(403, 'line_not_accepted') };
+  page.locked = checkinLockedFields(site, page); // 来店回数など、保管庫が値を決めて書くフィールドはメンバーに編集させない(edit.js)
   const token = await pageToken(env, page).catch(() => null);
   if (!token) return { error: fail(503, 'token') };
   const k = kintoneFor(env, site, page);
@@ -414,6 +415,7 @@ async function openSignup(env, site, token) {
   const pages = await listPages(env.DB, site.id);
   const page = pages.find((p) => p.id === t.p);
   if (!page || !signupCapable(page, ident)) return { error: fail(404, 'page_stopped') };
+  page.locked = checkinLockedFields(site, page);
   const viewToken = await pageToken(env, page).catch(() => null);
   if (!viewToken) return { error: fail(503, 'token') };
   const k = kintoneFor(env, site, page);
@@ -432,8 +434,10 @@ export async function signup(env, ctx, site, body) {
   if (s.error) return s.error;
   const { t, ident, pages, page, k, fields } = s;
   const method = t.k === 'line' ? 'line' : 'email';
+  // 登録のあとの戻り先: 来店チェックインの入口(QR)から来た人はチェックインの画面へ(トークンに入れて署名した値)。ほかは登録したページ
+  const after = typeof t.next === 'string' && CHECKIN_PATH_RE.test(t.next) ? t.next : `/${page.slug}/`;
   // 既にレコードがあれば作らない(二重登録の防止)
-  if ((await checkMembership(env, site, [page], ident)).length) return completeLogin(env, site, ctx, { ident, method, pageIds: [page.id], next: `/${page.slug}/`, pages });
+  if ((await checkMembership(env, site, [page], ident)).length) return completeLogin(env, site, ctx, { ident, method, pageIds: [page.id], next: after, pages });
   const values = body.values && typeof body.values === 'object' && !Array.isArray(body.values) ? body.values : {};
   const input = {};
   for (const [code, raw] of Object.entries(values)) {
@@ -458,7 +462,7 @@ export async function signup(env, ctx, site, body) {
   }
   await logOp(env.DB, site.id, page.id, 'member', 'signup', { m: h });
   const pageIds = await checkMembership(env, site, scopePages(site, pages, page), ident);
-  return completeLogin(env, site, ctx, { ident, method, pageIds: pageIds.length ? pageIds : [page.id], next: `/${page.slug}/`, pages });
+  return completeLogin(env, site, ctx, { ident, method, pageIds: pageIds.length ? pageIds : [page.id], next: after, pages });
 }
 
 // ---- LINE 連携(MYPAGE 設計 §4.2.10)----

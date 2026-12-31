@@ -25,8 +25,11 @@ export const isChannelId = (v) => typeof v === 'string' && LINE_CHANNEL_ID_RE.te
 export const isChannelSecret = (v) => typeof v === 'string' && LINE_SECRET_RE.test(v);
 export const lineCallbackUrl = (env) => `https://${env.AUTH_HOST}/line/callback`;
 
-export function authorizeUrl(channelId, { redirectUri, state, nonce, challenge }) {
+// botPrompt: 'normal'(同意の画面に友だち追加の選択を出す)| 'aggressive'(同意の画面のあとに友だち追加の画面を出す)。
+//   ログインのチャネルに LINE 公式アカウントが結び付けてあるときだけ働く(無ければ LINE が無視する)
+export function authorizeUrl(channelId, { redirectUri, state, nonce, challenge, botPrompt = '' }) {
   const p = new URLSearchParams({ response_type: 'code', client_id: channelId, redirect_uri: redirectUri, state, scope: 'openid profile', nonce, code_challenge: challenge, code_challenge_method: 'S256' });
+  if (botPrompt === 'normal' || botPrompt === 'aggressive') p.set('bot_prompt', botPrompt);
   return `${AUTH_URL}?${p}`;
 }
 

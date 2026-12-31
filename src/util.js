@@ -30,7 +30,7 @@ export const clientIp = (request) => request.headers.get('CF-Connecting-IP') || 
 // 戻り先(next)はサイト内の絶対パスだけを許す(オープンリダイレクト防止)
 export function safeNext(next) {
   if (typeof next !== 'string' || !next.startsWith('/') || next.startsWith('//') || next.includes('\\') || next.length > 500) return '/';
-  if (next.startsWith('/_') && !/^\/_card(\/\d{1,12})?$/.test(next)) return '/'; // /_card(メンバー証)だけは戻り先にできる
+  if (next.startsWith('/_') && !/^\/_card(\/\d{1,12})?$/.test(next) && !/^\/_checkin\/[A-Za-z0-9_-]{16}$/.test(next)) return '/'; // /_card(メンバー証)と /_checkin/{店舗}(来店チェックイン)だけは戻り先にできる
   return next;
 }
 

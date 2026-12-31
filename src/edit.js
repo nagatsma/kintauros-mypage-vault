@@ -50,7 +50,8 @@ export function editableFieldCodes(page, fields) {
   const rec = s.record || {};
   const lineField = s.line && s.line.field;
   const memberField = s.member && s.member.field;
-  return Object.keys(s.fields).filter((c) => s.fields[c].view && s.fields[c].edit && editableDef(fields[c], copied) && c !== rec.updaterField && c !== rec.lastLoginField && c !== memberField && c !== lineField);
+  const locked = page.locked || []; // 保管庫が値を決めて書くフィールド(来店回数など。member-data.js が付ける)
+  return Object.keys(s.fields).filter((c) => s.fields[c].view && s.fields[c].edit && editableDef(fields[c], copied) && c !== rec.updaterField && c !== rec.lastLoginField && c !== memberField && c !== lineField && !locked.includes(c));
 }
 
 // ---- 値の変換と kintone 標準の検証(raw: string | string[]) ----
@@ -348,7 +349,8 @@ export function commentText(lang, { kind, email, tableLabel, summary }) {
 export function signupFieldCodes(page, fields) {
   const copied = lookupTargets(fields);
   const s = page.settings;
-  return (s.signup.fields || []).filter((c) => fields[c] && editableDef(fields[c], copied) && fields[c].type !== 'FILE' && c !== s.member.field && c !== (s.line && s.line.field));
+  const locked = page.locked || [];
+  return (s.signup.fields || []).filter((c) => fields[c] && editableDef(fields[c], copied) && fields[c].type !== 'FILE' && c !== s.member.field && c !== (s.line && s.line.field) && !locked.includes(c));
 }
 export function planSignup({ page, fields, input, ident, lang }) {
   const M = msgFor(lang);
