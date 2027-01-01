@@ -4,9 +4,9 @@
 //   - KEK: Worker シークレット(base64 の 32 バイト)。名前は Worker ごとに違う(publish: SUBMISSION_KEK / mypage: MYPAGE_KEK)ので
 //     createEnvelope({ kekVar, hmacInfo }) で束ねて使う
 //   - DEK: テナント(ページ)ごとの AES-256-GCM 鍵。API トークン・一時的な本文を暗号化する
-//   - 管理者専用鍵: ECDH P-256 の公開鍵(JWK)で ECIES(一時鍵 + HKDF-SHA256 + AES-256-GCM)。info は呼び出し側が固定する
+//   - 管理者専用鍵: ECDH の公開鍵(JWK)で ECIES(一時鍵 + HKDF + AES-256-GCM)。P-384 + HKDF-SHA384(現行)/ P-256 + HKDF-SHA256(旧)。info は呼び出し側が固定する
 // 出力はすべて JSON 文字列(D1 の TEXT 列に入れる)。形式:
-//   DEK 包み: { alg: 'A256GCM-KW', iv, ct } / JSON: { alg: 'A256GCM', iv, ct } / ECIES: { alg: 'ECIES-P256', epk: <JWK>, iv, ct }
+//   DEK 包み: { alg: 'A256GCM-KW', iv, ct } / JSON: { alg: 'A256GCM', iv, ct } / ECIES: { alg: 'ECIES-P384' | 'ECIES-P256', epk: <JWK>, iv, ct }
 import { safeJsonParse } from './util.js';
 
 const enc = new TextEncoder();
@@ -122,30 +122,55 @@ export async function decryptBytes(keyB64, buf) {
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.subarray(0, 12) }, key, all.subarray(12)));
 }
 
-// ---- 管理者専用鍵(公開鍵)で JSON を暗号化(ECIES)。info は用途ごとに固定する(publish: 'kintauros-publish-form/v1')----
-export function isValidP256PublicJwk(jwk) {
-  return !!(jwk && typeof jwk === 'object' && jwk.kty === 'EC' && jwk.crv === 'P-256' && typeof jwk.x === 'string' && typeof jwk.y === 'string' && !jwk.d);
+// ---- 管理者専用鍵(公開鍵)で JSON を暗号化(ECIES)。info は用途と方式ごとに呼び出し側が固定する ----
+// 方式は公開鍵の曲線で決まる(暗号化)/ 暗号文の alg で決まる(復号)。方式を足すときはこの表に 1 行足す。
+//   P-384: 現行(2027-01〜。docs/FORM-ADMIN-KEY-MIGRATION-2027-01.md)/ P-256: 旧。入れ替えが済んでいない鍵と、その鍵で作った暗号文のために残す
+const ECIES_SUITES = {
+  'P-384': { alg: 'ECIES-P384', hash: 'SHA-384', bits: 384, coord: 64 },
+  'P-256': { alg: 'ECIES-P256', hash: 'SHA-256', bits: 256, coord: 43 },
+};
+const suiteOfAlg = (alg) => {
+  for (const crv of Object.keys(ECIES_SUITES)) if (ECIES_SUITES[crv].alg === alg) return { crv, ...ECIES_SUITES[crv] };
+  return null;
+};
+export const ECIES_CURVES = Object.keys(ECIES_SUITES);
+// 公開鍵 JWK の検査(曲線は表にあるものだけ。座標は曲線の長さの base64url。秘密鍵の成分 d が混ざっていたら拒否)
+export function isValidAdminPublicJwk(jwk) {
+  if (!jwk || typeof jwk !== 'object' || jwk.kty !== 'EC' || jwk.d) return false;
+  const suite = Object.prototype.hasOwnProperty.call(ECIES_SUITES, jwk.crv) ? ECIES_SUITES[jwk.crv] : null;
+  if (!suite) return false;
+  const coord = (v) => typeof v === 'string' && v.length === suite.coord && /^[A-Za-z0-9_-]+$/.test(v);
+  return coord(jwk.x) && coord(jwk.y);
 }
-async function eciesAesKey(sharedBits, usage, info) {
+// 暗号文の方式名('ECIES-P384' など)。読めなければ null
+export function eciesAlgOf(text) {
+  const obj = safeJsonParse(text);
+  return obj && typeof obj.alg === 'string' && suiteOfAlg(obj.alg) ? obj.alg : null;
+}
+async function eciesAesKey(sharedBits, usage, info, hash) {
   const hk = await crypto.subtle.importKey('raw', sharedBits, { name: 'HKDF' }, false, ['deriveKey']);
-  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: enc.encode(info) }, hk, { name: 'AES-GCM', length: 256 }, false, [usage]);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash, salt: new Uint8Array(0), info: enc.encode(info) }, hk, { name: 'AES-GCM', length: 256 }, false, [usage]);
 }
 export async function eciesEncrypt(adminPubJwk, obj, info) {
-  const pub = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: adminPubJwk.x, y: adminPubJwk.y }, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, eph.privateKey, 256);
-  const aes = await eciesAesKey(shared, 'encrypt', info);
+  if (!isValidAdminPublicJwk(adminPubJwk)) throw new Error('invalid public key');
+  const crv = adminPubJwk.crv;
+  const suite = ECIES_SUITES[crv];
+  const pub = await crypto.subtle.importKey('jwk', { kty: 'EC', crv, x: adminPubJwk.x, y: adminPubJwk.y }, { name: 'ECDH', namedCurve: crv }, false, []);
+  const eph = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: crv }, true, ['deriveBits']);
+  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: pub }, eph.privateKey, suite.bits);
+  const aes = await eciesAesKey(shared, 'encrypt', info, suite.hash);
   const r = await aesEncrypt(aes, enc.encode(JSON.stringify(obj)));
   const epk = await crypto.subtle.exportKey('jwk', eph.publicKey);
-  return JSON.stringify({ alg: 'ECIES-P256', epk: { kty: 'EC', crv: 'P-256', x: epk.x, y: epk.y }, ...r });
+  return JSON.stringify({ alg: suite.alg, epk: { kty: 'EC', crv, x: epk.x, y: epk.y }, ...r });
 }
 // 秘密鍵 JWK での復号(テストとプラグイン側の参考実装。Worker の実行経路では使わない = 当社は復号できない)
 export async function eciesDecrypt(privJwk, text, info) {
   const obj = safeJsonParse(text);
-  if (!obj || obj.alg !== 'ECIES-P256') throw new Error('invalid ciphertext');
-  const priv = await crypto.subtle.importKey('jwk', privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const epk = await crypto.subtle.importKey('jwk', obj.epk, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, priv, 256);
-  const aes = await eciesAesKey(shared, 'decrypt', info);
+  const suite = obj && suiteOfAlg(obj.alg);
+  if (!suite || !obj.epk || obj.epk.crv !== suite.crv || !privJwk || privJwk.crv !== suite.crv) throw new Error('invalid ciphertext');
+  const priv = await crypto.subtle.importKey('jwk', privJwk, { name: 'ECDH', namedCurve: suite.crv }, false, ['deriveBits']);
+  const epk = await crypto.subtle.importKey('jwk', obj.epk, { name: 'ECDH', namedCurve: suite.crv }, false, []);
+  const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, priv, suite.bits);
+  const aes = await eciesAesKey(shared, 'decrypt', info, suite.hash);
   return JSON.parse(dec.decode(await aesDecrypt(aes, obj)));
 }
