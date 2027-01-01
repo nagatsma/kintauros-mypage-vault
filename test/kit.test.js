@@ -2,7 +2,7 @@
 // このファイルは直接直さない。直すときは複製元を直して同期し、どちらを直したかを PR に書く
 import { describe, expect, it } from 'vitest';
 import { normalizeKintoneDomain } from '../src/kit/domain.js';
-import { createEnvelope, decryptJson, eciesDecrypt, eciesEncrypt, encryptJson } from '../src/kit/crypto.js';
+import { createEnvelope, decryptJson, eciesAlgOf, eciesDecrypt, eciesEncrypt, encryptJson, isValidAdminPublicJwk } from '../src/kit/crypto.js';
 import { createKintone, invalidRecordBody } from '../src/kit/kintone.js';
 
 const KEK = 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=';
@@ -43,6 +43,46 @@ describe('crypto envelope', () => {
     const ct = await eciesEncrypt(pub, { a: 1 }, 'info/v1');
     expect(await eciesDecrypt(priv, ct, 'info/v1')).toEqual({ a: 1 });
     await expect(eciesDecrypt(priv, ct, 'info/v2')).rejects.toThrow();
+  });
+  const keyPair = async (crv) => {
+    const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: crv }, true, ['deriveBits']);
+    return { pub: await crypto.subtle.exportKey('jwk', kp.publicKey), priv: await crypto.subtle.exportKey('jwk', kp.privateKey) };
+  };
+  it('ECIES の方式は公開鍵の曲線で決まる(P-384 は ECIES-P384、P-256 は ECIES-P256)', async () => {
+    const k384 = await keyPair('P-384');
+    const k256 = await keyPair('P-256');
+    const c384 = await eciesEncrypt(k384.pub, { s: '山田' }, 'info');
+    const c256 = await eciesEncrypt(k256.pub, { s: '山田' }, 'info');
+    expect(JSON.parse(c384).alg).toBe('ECIES-P384');
+    expect(JSON.parse(c384).epk.crv).toBe('P-384');
+    expect(JSON.parse(c384).epk.d).toBeUndefined();
+    expect(eciesAlgOf(c384)).toBe('ECIES-P384');
+    expect(eciesAlgOf(c256)).toBe('ECIES-P256');
+    expect(eciesAlgOf('{"alg":"ECIES-X"}')).toBeNull();
+    expect(c384).not.toContain('山田');
+    expect(await eciesDecrypt(k384.priv, c384, 'info')).toEqual({ s: '山田' });
+    expect(await eciesDecrypt(k256.priv, c256, 'info')).toEqual({ s: '山田' });
+    // 曲線の違う鍵・別の鍵では復号できない
+    await expect(eciesDecrypt(k256.priv, c384, 'info')).rejects.toThrow();
+    await expect(eciesDecrypt(k384.priv, c256, 'info')).rejects.toThrow();
+    await expect(eciesDecrypt((await keyPair('P-384')).priv, c384, 'info')).rejects.toThrow();
+    // alg と一時鍵の曲線が食い違う暗号文は拒否する
+    const forged = JSON.stringify({ ...JSON.parse(c384), alg: 'ECIES-P256' });
+    await expect(eciesDecrypt(k384.priv, forged, 'info')).rejects.toThrow();
+  });
+  it('管理者の公開鍵の検査: 曲線は P-384 / P-256 だけ、座標の長さ、秘密鍵の成分を拒否', async () => {
+    const k384 = await keyPair('P-384');
+    const k256 = await keyPair('P-256');
+    const pubOnly = (j) => ({ kty: 'EC', crv: j.crv, x: j.x, y: j.y });
+    expect(isValidAdminPublicJwk(pubOnly(k384.pub))).toBe(true);
+    expect(isValidAdminPublicJwk(pubOnly(k256.pub))).toBe(true);
+    expect(isValidAdminPublicJwk(k384.priv)).toBe(false);
+    expect(isValidAdminPublicJwk({ ...pubOnly(k256.pub), crv: 'P-384' })).toBe(false);
+    expect(isValidAdminPublicJwk({ ...pubOnly(k384.pub), crv: 'P-521' })).toBe(false);
+    expect(isValidAdminPublicJwk({ ...pubOnly(k384.pub), crv: '__proto__' })).toBe(false);
+    expect(isValidAdminPublicJwk({ kty: 'RSA', n: 'x', e: 'AQAB' })).toBe(false);
+    expect(isValidAdminPublicJwk(null)).toBe(false);
+    await expect(eciesEncrypt({ ...pubOnly(k256.pub), crv: 'P-384' }, {}, 'info')).rejects.toThrow();
   });
 });
 
